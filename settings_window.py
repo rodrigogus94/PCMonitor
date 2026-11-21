@@ -1,5 +1,7 @@
 """Janela de configurações: widgets, leituras ao vivo, ajustes gerais e histórico."""
 import os
+import subprocess
+import sys
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
@@ -11,6 +13,7 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem, QVBoxLayout, QWidget, QMessageBox,
 )
 
+import applog
 import autostart
 import config
 import history
@@ -436,6 +439,13 @@ class SettingsWindow(QWidget):
         self.lb_status = QLabel()
         self.lb_status.setWordWrap(True)
         v4.addWidget(self.lb_status)
+        btn_log = QPushButton("Abrir log")
+        btn_log.setToolTip("Abre o arquivo com os erros internos do programa (útil para diagnosticar falhas).")
+        btn_log.clicked.connect(self._open_log)
+        row_log = QHBoxLayout()
+        row_log.addWidget(btn_log)
+        row_log.addStretch(1)
+        v4.addLayout(row_log)
         lay.addWidget(g4)
         lay.addStretch(1)
         return w
@@ -468,6 +478,19 @@ class SettingsWindow(QWidget):
             self.cfg["start_with_windows"] = c
         self._loading = False
         self.changed.emit()
+
+    def _open_log(self):
+        path = applog.log_path()
+        if not os.path.exists(path):
+            QMessageBox.information(self, "PC Monitor", f"Ainda não há log (nenhum erro registrado).\n\n{path}")
+            return
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["notepad.exe", path])   # .log pode não ter programa associado
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        except OSError as e:
+            QMessageBox.warning(self, "PC Monitor", f"Não foi possível abrir o log: {e}\n\n{path}")
 
     def _open_folder(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(self.history_folder))
