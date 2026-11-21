@@ -1,6 +1,7 @@
 """Coleta de sensores: psutil (CPU/RAM/disco/rede), NVML (NVIDIA) e LibreHardwareMonitor (temperaturas do Ryzen etc.)."""
 import ctypes
 import datetime as _dt
+import logging
 import os
 import subprocess
 import sys
@@ -16,6 +17,7 @@ try:
 except Exception:  # noqa: BLE001
     pynvml = None
 
+log = logging.getLogger("pcmonitor")
 LIB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libs")
 
 
@@ -29,6 +31,7 @@ class Metric:
     vmax: Optional[float] = None  # valor máximo (para a barrinha)
     text: bool = False
     alert: bool = True          # colorir por limites (verde/amarelo/vermelho)
+    alias_of: Optional[str] = None   # id do sensor original, quando esta métrica é só um atalho dele
 
     def __post_init__(self):
         if not self.short:
@@ -135,8 +138,8 @@ class Collector:
             line = (r.stdout or "").strip().splitlines()
             if line:
                 self._last_crash = _dt.datetime.fromisoformat(line[-1].strip())
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            log.warning("Não foi possível ler o último reinício inesperado: %s", e)
 
     # ------------------------------------------------------------------ catálogo
     def _add(self, m):
@@ -194,6 +197,7 @@ class Collector:
                 self._add(Metric(f"{p}.fan", f"{short} · ventoinha", "GPU fan", "%", g, 100, alert=False))
                 self._nv.append((p, h))
         except Exception as e:  # noqa: BLE001
+            log.warning("NVML indisponível: %s", e)
             self.nv_error = str(e)
             self._nv = []
 
@@ -229,6 +233,7 @@ class Collector:
         try:
             import clr  # pythonnet
         except Exception as e:  # noqa: BLE001
+            log.warning("pythonnet indisponível: %s", e)
             self.lhm_error = f"pythonnet não instalado ({e})"
             return
         main_dll = os.path.join(LIB_DIR, "LibreHardwareMonitorLib.dll")
@@ -240,8 +245,8 @@ class Collector:
                 if fn.lower().endswith(".dll") and fn != "LibreHardwareMonitorLib.dll":
                     try:
                         clr.AddReference(os.path.join(LIB_DIR, fn))
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as e:  # noqa: BLE001
+                        log.info("DLL de apoio ignorada (%s): %s", fn, e)
             clr.AddReference(main_dll)
             from LibreHardwareMonitor.Hardware import Computer  # type: ignore
             c = Computer()
@@ -255,6 +260,7 @@ class Collector:
             self._lhm_comp = c
             self._collect_lhm_hardware()
         except Exception as e:  # noqa: BLE001
+            log.exception("Falha ao iniciar o LibreHardwareMonitor")
             self.lhm_error = f"falha ao iniciar LibreHardwareMonitor: {e}"
             self._lhm_comp = None
             return
@@ -314,7 +320,7 @@ class Collector:
         t = pick(temps, ["Tctl", "Tdie", "Package", "CPU"])
         if t:
             self._alias["cpu.temp"] = t
-            self._add(Metric("cpu.temp", "CPU · temperatura", "CPU temp", "°C", "CPU", 100))
+            self._add(Metric("cpu.temp", "CPU · temperatura", "CPU temp", "°C", "CPU", 100, alias_of=t))
         w = pick(powers, ["Package"])
         if w:
             self._alias["cpu.power"] = w

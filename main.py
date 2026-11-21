@@ -1,5 +1,6 @@
 """PC Monitor — monitor em tempo real com widgets flutuantes.  Execute:  python main.py"""
 import datetime as dt
+import logging
 import os
 import sys
 import time
@@ -10,11 +11,16 @@ from PySide6.QtCore import QLockFile, QObject, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
+import applog
 import config
+import diagnostics
 import history
 from sensors import Collector, format_value, is_admin
 from settings_window import SettingsWindow
 from widget import MonitorWidget
+
+
+log = logging.getLogger("pcmonitor")
 
 
 def make_icon():
@@ -64,23 +70,37 @@ class SensorThread(QThread):
     def stop(self):
         self._stop = True
 
+    def _sleep(self, ms):
+        """Dorme em fatias curtas para o encerramento do programa não esperar o intervalo inteiro."""
+        end = time.monotonic() + ms / 1000
+        while not self._stop:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            self.msleep(int(min(100, left * 1000) + 1))
+
     def run(self):
         try:
             col = Collector()
         except Exception as e:  # noqa: BLE001
+            log.exception("Falha ao iniciar os sensores")
             self.failed.emit(str(e))
             return
         self.catalog_ready.emit(col.catalog, {"lhm_error": col.lhm_error, "nv_error": col.nv_error})
-        self.msleep(400)
+        self._sleep(400)
+        fails = 0
         while not self._stop:
             t0 = time.monotonic()
             try:
                 vals = col.sample()
             except Exception:  # noqa: BLE001
+                fails += 1
+                if fails == 1 or fails % 60 == 0:   # não encher o log a cada segundo
+                    log.exception("Falha ao ler os sensores (ocorrência %d)", fails)
                 vals = {}
             self.sampled.emit(vals)
             wait = int(self._interval()) - int((time.monotonic() - t0) * 1000)
-            self.msleep(max(50, wait))
+            self._sleep(max(50, wait))
         col.close()
 
 
@@ -265,18 +285,25 @@ class Controller(QObject):
         if not a["enabled"]:
             return
         checks = []
+        shadowed = {m.alias_of for m in self.catalog.values() if m.alias_of}   # evita alerta duplicado (cpu.temp)
         for mid, m in self.catalog.items():
-            if m.unit == "°C" and (mid == "cpu.temp" or mid.endswith(".temp")):
-                v = values.get(mid)
-                if v is not None and v >= a["temp_c"]:
-                    checks.append((mid, f"{m.label} em {v:.0f} °C (limite {a['temp_c']} °C)"))
+            if m.unit != "°C" or mid in shadowed:
+                continue
+            v = values.get(mid)
+            # acima de 125 °C é lixo de sensor (comum em placas-mãe), não temperatura real
+            if v is not None and a["temp_c"] <= v <= 125:
+                checks.append((mid, f"{m.label} em {v:.0f} °C (limite {a['temp_c']} °C)"))
         v = values.get("ram.pct")
         if v is not None and v >= a["ram_pct"]:
             checks.append(("ram.pct", f"RAM em {v:.0f}% (limite {a['ram_pct']}%)"))
+        due = []
         for key, msg in checks:
             if now - self._alert_t.get(key, -1e9) >= a["cooldown_s"]:
                 self._alert_t[key] = now
-                self.tray.showMessage("PC Monitor — alerta", msg, QSystemTrayIcon.Warning, 8000)
+                due.append(msg)
+        if due:   # uma notificação só, mesmo com vários sensores acima do limite
+            extra = f"\n(+{len(due) - 4} outros)" if len(due) > 4 else ""
+            self.tray.showMessage("PC Monitor — alerta", "\n".join(due[:4]) + extra, QSystemTrayIcon.Warning, 8000)
 
     # ------------------------------------------------------------ saída
     def shutdown(self):
@@ -285,9 +312,12 @@ class Controller(QObject):
         self._closed = True
         try:
             self.thread.stop()
+            diagnostics.cancel()              # interrompe um diagnóstico em andamento
+            if self.settings:
+                self.settings.shutdown()
             self.thread.wait(3000)
         except Exception:  # noqa: BLE001
-            pass
+            log.exception("Erro ao encerrar")
         self.logger.close()
         config.save(self.cfg)
 
@@ -297,6 +327,7 @@ class Controller(QObject):
 
 
 def main():
+    applog.setup()
     app = QApplication(sys.argv)
     app.setApplicationName("PC Monitor")
     app.setQuitOnLastWindowClosed(False)

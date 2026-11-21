@@ -47,7 +47,8 @@ class SettingsWindow(QWidget):
         self.tabs.addTab(self._build_widgets_tab(), "Widgets")
         self._tab_live = self._build_live_tab()
         self.tabs.addTab(self._tab_live, "Ao vivo")
-        self.tabs.addTab(self._build_general_tab(), "Geral")
+        self._tab_general = self._build_general_tab()
+        self.tabs.addTab(self._tab_general, "Geral")
         self._tab_diag = DiagnosticsTab(cfg, get_session_path or (lambda: None), self.changed.emit)
         self.tabs.addTab(self._tab_diag, "Diagnóstico")
         self._tab_hist = self._build_history_tab()
@@ -577,8 +578,12 @@ class SettingsWindow(QWidget):
         w = self.tabs.widget(i)
         if w is self._tab_hist:
             self._load_history()
-        elif i == 2:
+        elif w is self._tab_general:
             self.update_status()
+
+    def shutdown(self):
+        """Chamado ao sair do programa: para o que estiver rodando em segundo plano."""
+        self._tab_diag.shutdown()
 
     def rebuild_all(self):
         self._rebuild_tree()

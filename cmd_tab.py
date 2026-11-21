@@ -79,8 +79,8 @@ class CommandsTab(QWidget):
         hyp = set()
         if self.report:
             for h in self.report.hypotheses[:2]:
-                if h[2] > 0:
-                    hyp |= diagnostics.HYP_TAGS.get(h[0], set())
+                if h.score > 0:
+                    hyp |= diagnostics.HYP_TAGS.get(h.key, set())
         self.items = cmd_suggestions.suggest(tags, hyp or None, self.cb_all.isChecked())
         self.lb_ctx.setText(f"Foco: <b>{_label}</b>" + (" — ordenados pelas causas prováveis do último diagnóstico"
                                                          if hyp else ""))

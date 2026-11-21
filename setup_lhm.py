@@ -1,16 +1,20 @@
-"""Baixa o LibreHardwareMonitor (biblioteca que lê temperaturas da CPU/placa/SSD) para a pasta libs/.
+"""Baixa uma versão fixa do LibreHardwareMonitor, conferindo o SHA-256 (biblioteca que lê temperaturas da CPU/placa/SSD) para a pasta libs/.
 Uso:  python setup_lhm.py"""
+import hashlib
 import io
-import json
 import os
 import sys
 import urllib.request
 import zipfile
 
-API = "https://api.github.com/repos/LibreHardwareMonitor/LibreHardwareMonitor/releases/latest"
+# Versão fixa + SHA-256 do zip (hash publicado na página da release). Para atualizar, troque as duas linhas.
+LHM_TAG = "v0.9.6"
+LHM_ASSET = "LibreHardwareMonitor.zip"
+LHM_SHA256 = "086d9f1b5a99e643edc2cfaaac16051685b551e4c5ac0b32a57c58c0e529c001"
+URL = f"https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/{LHM_TAG}/{LHM_ASSET}"
 LIBS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libs")
 MANUAL = ("\nSe o download automático falhar, faça manualmente:\n"
-          "  1. Abra https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/latest\n"
+          f"  1. Abra https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/tag/{LHM_TAG}\n"
           "  2. Baixe o arquivo .zip principal (LibreHardwareMonitor.zip)\n"
           f"  3. Extraia TODOS os arquivos .dll dele para: {LIBS}\n")
 
@@ -21,27 +25,14 @@ def get(url):
         return r.read()
 
 
-def pick_asset(assets):
-    zips = [a for a in assets if a["name"].lower().endswith(".zip")]
-    for a in zips:
-        if a["name"].lower() == "librehardwaremonitor.zip":
-            return a
-    for a in zips:
-        n = a["name"].lower()
-        if "librehardwaremonitor" in n and ".net" not in n and "net8" not in n and "net9" not in n:
-            return a
-    return zips[0] if zips else None
-
-
 def main():
     os.makedirs(LIBS, exist_ok=True)
     try:
-        rel = json.loads(get(API))
-        asset = pick_asset(rel.get("assets", []))
-        if not asset:
-            raise RuntimeError("nenhum .zip encontrado na release")
-        print(f"Baixando {asset['name']} ({rel.get('tag_name')})…")
-        data = get(asset["browser_download_url"])
+        print(f"Baixando {LHM_ASSET} ({LHM_TAG})…")
+        data = get(URL)
+        got = hashlib.sha256(data).hexdigest()
+        if got != LHM_SHA256:
+            raise RuntimeError(f"SHA-256 diferente do esperado (recebido {got}). Download descartado por segurança.")
         count = 0
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             for info in z.infolist():

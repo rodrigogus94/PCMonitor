@@ -1,10 +1,14 @@
 """Configuração persistente do PC Monitor (JSON em %APPDATA%/PCMonitor)."""
 import copy
+import datetime
 import json
+import logging
 import os
+import shutil
 import uuid
 
 APP_NAME = "PCMonitor"
+log = logging.getLogger("pcmonitor")
 
 
 def data_dir():
@@ -84,13 +88,45 @@ def _merge(base, over):
     return base
 
 
+def _backup_bad_config(path):
+    """Guarda uma cópia da config ilegível, para ela não ser sobrescrita sem deixar rastro."""
+    try:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        shutil.copy2(path, f"{path}.corrompido-{stamp}")
+    except OSError:
+        pass
+
+
+def _valid_thresholds(cfg):
+    """Garante os pares [amarelo, vermelho] numéricos; senão volta ao padrão."""
+    th = cfg.get("thresholds")
+    for key in ("temp", "pct"):
+        pair = th.get(key) if isinstance(th, dict) else None
+        ok = (isinstance(pair, list) and len(pair) == 2
+              and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in pair))
+        if not ok:
+            log.warning("Limites '%s' inválidos na config; usando o padrão.", key)
+            if not isinstance(th, dict):
+                th = cfg["thresholds"] = copy.deepcopy(DEFAULT["thresholds"])
+            th[key] = list(DEFAULT["thresholds"][key])
+
+
 def load():
     cfg = copy.deepcopy(DEFAULT)
+    path = config_path()
     try:
-        with open(config_path(), "r", encoding="utf-8") as f:
-            _merge(cfg, json.load(f))
-    except (OSError, ValueError):
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("a raiz do JSON não é um objeto")
+        _merge(cfg, data)
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        log.error("Config ilegível (%s); usando o padrão e guardando uma cópia.", e)
+        _backup_bad_config(path)
+        cfg = copy.deepcopy(DEFAULT)
+    _valid_thresholds(cfg)
     widgets = []
     for w in cfg.get("widgets") or []:
         if isinstance(w, dict):
@@ -110,5 +146,5 @@ def save(cfg):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
         os.replace(tmp, path)
-    except OSError:
-        pass
+    except OSError as e:
+        log.error("Não foi possível salvar a config: %s", e)

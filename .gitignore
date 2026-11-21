@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# DLLs baixadas por setup_lhm.py / instalar.bat (não versionar binários de terceiros)
+libs/*
+!libs/LEIA-ME.txt
+
+# Saídas locais
+sensores.txt
+.plano/

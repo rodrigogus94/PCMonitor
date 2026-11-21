@@ -1,0 +1,12 @@
+name: Testes
+on: [push, pull_request]
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Rodar testes
+        run: python -X utf8 -m unittest discover -s tests -t . -v

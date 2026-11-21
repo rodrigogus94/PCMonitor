@@ -32,7 +32,8 @@ def set_enabled(enabled, admin):
                       "/sc", "onlogon", "/rl", "highest", "/f"])
             if r.returncode == 0:
                 _remove_run_key(winreg)
-                return True, "Ativado (tarefa agendada com privilégios de administrador)."
+                return True, ("Ativado (tarefa agendada com privilégios de administrador). Atenção: ela executa os "
+                              "arquivos desta pasta com privilégios elevados; mantenha a pasta protegida e não a mova.")
             return False, "Falha ao criar a tarefa: " + (r.stderr or r.stdout).strip()
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:

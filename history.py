@@ -228,17 +228,28 @@ def unclean_last_values(folder, exclude=None, limit=15):
     return out
 
 
+def _span_seconds(first_ts, last_ts):
+    """Duração real (s) entre a primeira e a última linha de uma sessão (0 se não der para ler)."""
+    try:
+        a = dt.datetime.strptime(first_ts, TS_FMT)
+        b = dt.datetime.strptime(last_ts, TS_FMT)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, (b - a).total_seconds())
+
+
 def recent_stats(folder, hours=24, exclude=None):
     """Máx./média de cpu.temp e nv0.temp nas sessões das últimas `hours` horas (inclui a sessão atual)."""
     cutoff = dt.datetime.now() - dt.timedelta(hours=hours)
     acc = {"cpu.temp": [], "nv0.temp": []}
-    rows, interval = 0, 5
+    rows, interval, seconds = 0, 5, 0.0
     for path in list_sessions(folder):
         try:
             if dt.datetime.fromtimestamp(os.path.getmtime(path)) < cutoff:
                 break
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 header = None
+                first_ts = last_ts = None
                 for ln in f:
                     if ln.startswith("#") or not ln.strip():
                         continue
@@ -250,14 +261,17 @@ def recent_stats(folder, hours=24, exclude=None):
                     if len(row) != len(header):
                         continue
                     rows += 1
+                    last_ts = row[0]
+                    first_ts = first_ts or row[0]
                     for k, i in idx.items():
                         try:
                             acc[k].append(float(row[i]))
                         except ValueError:
                             pass
+            seconds += _span_seconds(first_ts, last_ts)
         except (OSError, StopIteration):
             continue
-    out = {"rows": rows, "interval_s": interval}
+    out = {"rows": rows, "interval_s": interval, "hours": seconds / 3600}
     for k, v in acc.items():
         if v:
             out[k] = {"max": max(v), "avg": sum(v) / len(v)}

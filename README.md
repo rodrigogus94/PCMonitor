@@ -18,7 +18,7 @@ Também grava um **histórico em arquivo** para investigar quedas e telas azuis.
 5. Dê dois cliques em `executar.bat`. Ele pede permissão de administrador, necessária para ler as
    temperaturas. O ícone aparece na bandeja, perto do relógio.
 
-Quem já usa o Git pode substituir os passos 1 e 2 por `git clone https://github.com/SEU-USUARIO/pcmonitor.git`,
+Quem já usa o Git pode substituir os passos 1 e 2 por `git clone https://github.com/rodrigogus94/PCMonitor.git`,
 o que facilita atualizar depois com `git pull`.
 
 ## Como usar
@@ -59,6 +59,10 @@ Ele não altera nada no sistema (exceto os botões de reparo da aba Ferramentas,
 O resultado é uma estimativa baseada em padrões conhecidos, não uma certeza: confirme com os testes indicados.
 Se algum dado não aparecer, use **Salvar dados brutos** e envie o arquivo para análise.
 
+**Privacidade:** o arquivo de dados brutos (.json) e o relatório incluem fabricante e modelo do PC, números de peça
+da RAM, nomes de discos e os comandos dos programas que iniciam com o Windows. Abra o arquivo e remova o que
+for pessoal antes de compartilhar.
+
 Nos widgets há também a métrica **Sem queda há**, que mostra o tempo desde o último reinício inesperado.
 
 ## Se a temperatura da CPU não aparecer
@@ -76,4 +80,11 @@ GPU NVIDIA (uso, temperatura, VRAM, watts) é lida direto do driver e não preci
 - Configurações ficam em `%APPDATA%\PCMonitor\config.json`.
 - "Iniciar com o Windows" usa o Agendador de Tarefas com privilégios elevados quando o programa está
   em administrador; sem administrador, as temperaturas da CPU podem não aparecer.
+- **Segurança do "Iniciar com o Windows":** a tarefa agendada roda com privilégios elevados e executa os arquivos desta
+  pasta. Qualquer programa que consiga alterar essa pasta ganharia administrador no próximo logon, então não deixe a
+  pasta em local compartilhado nem baixe arquivos para dentro dela.
+- O `setup_lhm.py` baixa uma versão fixa do LibreHardwareMonitor e confere o SHA-256 do arquivo antes de extrair.
+  Para atualizar, altere `LHM_TAG` e `LHM_SHA256` no script (o hash aparece na página da release no GitHub).
+- Erros internos ficam em `%APPDATA%\PCMonitor\pcmonitor.log` (útil quando algo falha em silêncio).
+- Testes: `.venv\Scripts\python.exe -m unittest discover -s tests`.
 - Para apagar tudo, feche o programa e remova a pasta do projeto e `%APPDATA%\PCMonitor`.

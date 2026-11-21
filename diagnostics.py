@@ -2,14 +2,14 @@
 import collections
 import datetime as dt
 import json
-import os
 import re
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 LOOKBACK_DAYS = 30
+_active_proc = None
 
 PS_SCRIPT = r"""
 $ErrorActionPreference = 'SilentlyContinue'
@@ -204,24 +204,37 @@ def collect():
     """Executa a coleta no Windows e devolve o dicionário bruto (JSON)."""
     if sys.platform != "win32":
         raise RuntimeError("O diagnóstico completo só funciona no Windows.")
-    path = os.path.join(tempfile.gettempdir(), "pcmonitor-diag.ps1")
-    with open(path, "w", encoding="utf-8-sig") as f:
-        f.write(PS_SCRIPT)
+    # O script vai por stdin (sem arquivo em %TEMP%): evita que outro processo do usuário troque o arquivo
+    # antes da execução (o app pode estar rodando como administrador).
+    global _active_proc
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
+    _active_proc = proc
     try:
-        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path],
-                           capture_output=True, timeout=300, creationflags=flags)
+        stdout, stderr = proc.communicate(PS_SCRIPT.encode("ascii") + b"\r\n", timeout=300)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError("A coleta do PowerShell passou de 5 minutos e foi cancelada.")
     finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-    out = p.stdout.decode("utf-8", errors="replace")
+        _active_proc = None
+    out = stdout.decode("utf-8", errors="replace")
     i, j = out.find("{"), out.rfind("}")
     if i < 0 or j <= i:
-        err = p.stderr.decode("utf-8", errors="replace").strip()[:600]
+        err = stderr.decode("utf-8", errors="replace").strip()[:600]
         raise RuntimeError("O PowerShell não devolveu dados. " + err)
     return json.loads(out[i:j + 1])
+
+
+def cancel():
+    """Cancela a coleta em andamento (chamado ao fechar o programa)."""
+    p = _active_proc
+    if p is not None:
+        try:
+            p.kill()
+        except OSError:
+            pass
 
 
 # ====================================================================== análise
@@ -287,7 +300,7 @@ HYP_TAGS = {
     "netdns": {"net"}, "netadapter": {"net"}, "security": {"security", "perf"}, "update": {"update", "os"},
 }
 HYP_ADVICE = {
-    "ram": ["Na BIOS, desative o EXPO/DOCP e deixe a memória no padrão. Use o PC normalmente por 2 a 3 dias.",
+    "ram": ["Na BIOS, desative o XMP/EXPO/DOCP e deixe a memória no padrão. Use o PC normalmente por 2 a 3 dias.",
             "Rode o MemTest86 (pendrive), 4 passadas completas. Se der erro, teste um pente por vez, no mesmo slot.",
             "Atualize a BIOS da placa-mãe (melhora a compatibilidade de memória).",
             "Se ainda houver erros com a RAM no padrão, o pente está com defeito: acione a garantia."],
@@ -332,6 +345,8 @@ HYP_ADVICE = {
     "update": ["Reinicie o PC e rode o Windows Update; se falhar, use a solução de problemas do Windows Update.",
                "Rode DISM RestoreHealth e SFC (aba Ferramentas) e libere espaço no C: (15 GB ou mais)."],
 }
+# WHEA-Logger: erros que o hardware já corrigiu (PCIe/machine check/cache corrigidos); não são falhas
+WHEA_CORRECTED_IDS = {17, 19, 46, 47}
 SYSTEM_APPS = ("dwm.exe", "msmpeng.exe", "explorer.exe", "svchost.exe", "tiworker.exe", "taskmgr.exe",
                "startmenuexperiencehost.exe", "runtimebroker.exe", "searchhost.exe", "sihost.exe")
 CRASH_CODES = {"c0000005": "acesso inválido à memória", "c0000374": "corrupção de heap", "c0000409": "falha de segurança/pilha"}
@@ -349,6 +364,14 @@ class Finding:
     tags: set = field(default_factory=set)
 
 
+class Hypothesis(NamedTuple):
+    key: str
+    name: str
+    score: int
+    evidence: list
+    advice: list
+
+
 @dataclass
 class Report:
     created: str = ""
@@ -357,7 +380,7 @@ class Report:
     findings: list = field(default_factory=list)      # todos
     relevant: list = field(default_factory=list)      # no foco do cenário
     others: list = field(default_factory=list)        # fora do foco
-    hypotheses: list = field(default_factory=list)    # (chave, nome, pontos, evidências, conselhos)
+    hypotheses: list = field(default_factory=list)    # lista de Hypothesis, da mais provável para a menos
     confidence: str = "baixa"
     collection_errors: list = field(default_factory=list)
 
@@ -372,12 +395,12 @@ class Report:
         L += ["SISTEMA"] + [f"  {s}" for s in self.system] + [""]
         t = self.top()
         if t:
-            L += [f"CAUSA MAIS PROVÁVEL (confiança {self.confidence}): {t[1]}", ""]
-            L += ["  Evidências:"] + [f"   - {e}" for e in t[3]]
-            L += ["  O que fazer:"] + [f"   {i}. {a}" for i, a in enumerate(t[4], 1)] + [""]
-            others = [h for h in self.hypotheses[1:] if h[2] > 0]
+            L += [f"CAUSA MAIS PROVÁVEL (confiança {self.confidence}): {t.name}", ""]
+            L += ["  Evidências:"] + [f"   - {e}" for e in t.evidence]
+            L += ["  O que fazer:"] + [f"   {i}. {a}" for i, a in enumerate(t.advice, 1)] + [""]
+            others = [h for h in self.hypotheses[1:] if h.score > 0]
             if others:
-                L += ["OUTRAS HIPÓTESES"] + [f"  - {h[1]} (pontos: {h[2]})" for h in others] + [""]
+                L += ["OUTRAS HIPÓTESES"] + [f"  - {h.name} (pontos: {h.score})" for h in others] + [""]
         else:
             L += ["Nenhuma causa provável identificada para este foco.", ""]
 
@@ -401,8 +424,8 @@ class Report:
             import cmd_suggestions
             hyp = set()
             for h in self.hypotheses[:2]:
-                if h[2] > 0:
-                    hyp |= HYP_TAGS.get(h[0], set())
+                if h.score > 0:
+                    hyp |= HYP_TAGS.get(h.key, set())
             items = [x for x in cmd_suggestions.suggest(SCENARIOS.get(self.scenario, SCENARIOS["geral"])[1], hyp or None)
                      if x[1].startswith("Ligados")] or cmd_suggestions.suggest(
                 SCENARIOS.get(self.scenario, SCENARIOS["geral"])[1])[:8]
@@ -449,30 +472,42 @@ def _loss(p):
     return 100.0 * (1 - float(p.get("ok") or 0) / float(p.get("sent") or 1))
 
 
-def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", recent=None):
-    now = now or dt.datetime.now()
-    scenario = scenario if scenario in SCENARIOS else "geral"
-    rep = Report(created=now.strftime("%d/%m/%Y %H:%M"), scenario=scenario)
-    rep.collection_errors = [str(e) for e in as_list(raw.get("errors"))]
-    score = collections.Counter()
-    evid = collections.defaultdict(list)
-    cur = {"tags": set()}
+class _Ctx:
+    """Estado compartilhado entre as seções da análise."""
 
-    def T(*tags):
-        cur["tags"] = set(tags)
+    def __init__(self, raw, history_info, milestone, now, scenario, recent):
+        self.raw, self.history_info, self.milestone, self.recent = raw, history_info, milestone, recent
+        self.now, self.scenario = now, scenario
+        self.rep = Report(created=now.strftime("%d/%m/%Y %H:%M"), scenario=scenario)
+        self.rep.collection_errors = [str(e) for e in as_list(raw.get("errors"))]
+        self.score = collections.Counter()
+        self.evid = collections.defaultdict(list)
+        self._tags = set()
+        self.osd, self.board = raw.get("os") or {}, raw.get("board") or {}
+        self.ram = as_list(raw.get("ram"))
+        self.build = str(self.osd.get("build") or "")
+        # valores calculados por uma seção e lidos por outras
+        self.power, self.bug_events, self.n30 = [], [], 0
+        self.codes, self.low_c, self.pw = collections.Counter(), False, {}
 
-    def F(f):
-        f.tags = set(cur["tags"])
-        rep.findings.append(f)
+    def T(self, *tags):
+        """Define as etiquetas dos próximos achados."""
+        self._tags = set(tags)
 
-    def add(key, pts, text):
-        score[key] += pts
-        evid[key].append(text)
+    def F(self, finding):
+        finding.tags = set(self._tags)
+        self.rep.findings.append(finding)
 
-    # ---------------------------------------------------------------- sistema
-    osd, board = raw.get("os") or {}, raw.get("board") or {}
-    ram = as_list(raw.get("ram"))
-    build = str(osd.get("build") or "")
+    def add(self, key, pts, text):
+        """Soma pontos a uma hipótese, guardando a evidência."""
+        self.score[key] += pts
+        self.evid[key].append(text)
+
+
+def _sec_system(ctx):
+    """Sistema"""
+    raw, rep, osd, board, ram, build = ctx.raw, ctx.rep, ctx.osd, ctx.board, ctx.ram, ctx.build
+
     if board:
         rep.system.append(f"{board.get('maker', '')} {board.get('model', '')} (placa {board.get('board', '')})")
         rep.system.append(f"CPU: {board.get('cpu', '')} — {board.get('cores', '?')} núcleos / {board.get('threads', '?')} threads")
@@ -488,7 +523,11 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
     for g in as_list(raw.get("gpus")):
         rep.system.append(f"GPU: {g.get('name')} (driver {g.get('driver')})")
 
-    # ---------------------------------------------------------------- quedas inesperadas
+
+def _sec_outages(ctx):
+    """Quedas inesperadas"""
+    raw, now, T, F, add = ctx.raw, ctx.now, ctx.T, ctx.F, ctx.add
+
     T("crash", "power")
     power = sorted(t for t in (parse_ts(e.get("t")) for e in as_list(raw.get("ev_power"))) if t)
     bug_events = [(parse_ts(e.get("t")), hex_code(e.get("m"))) for e in as_list(raw.get("ev_bugcheck"))]
@@ -510,8 +549,16 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
                   "Anote a data de cada mudança que fizer (BIOS, driver, Windows) com 'Marcar mudança' para comparar."))
         if n30 >= 3 and len(unmatched) / n30 >= 0.4:
             add("power", 12, f"{len(unmatched)} de {n30} quedas sem tela azul registrada (parece reinício seco)")
+    ctx.power = power
+    ctx.bug_events = bug_events
+    ctx.n30 = n30
 
-    # ---------------------------------------------------------------- telas azuis
+
+def _sec_bsod(ctx):
+    """Telas azuis"""
+    T, F, add = ctx.T, ctx.F, ctx.add
+    bug_events, n30 = ctx.bug_events, ctx.n30
+
     T("crash", "mem")
     codes = collections.Counter(c for _t, c in bug_events if c is not None)
     if codes:
@@ -540,8 +587,13 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
     elif n30:
         F(Finding("info", "Há quedas, mas nenhum código de tela azul foi lido do registro",
                   "Pode ser reinício seco (energia/hardware) ou o registro foi limpo."))
+    ctx.codes = codes
 
-    # ---------------------------------------------------------------- teste de memória do Windows
+
+def _sec_memdiag(ctx):
+    """Teste de memória do Windows"""
+    raw, T, F, add = ctx.raw, ctx.T, ctx.F, ctx.add
+
     T("crash", "mem", "apps", "perf")
     bad_re = re.compile(r"defeit|defective|bad memory|danific|défectu|defectu", re.I)
     for e in as_list(raw.get("ev_memdiag")):
@@ -554,7 +606,11 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
             F(Finding("ok", f"Teste de memória do Windows sem erros ({fmt_dt(when)})",
                       "O teste rápido do Windows pode não achar erros que o MemTest86 acha."))
 
-    # ---------------------------------------------------------------- RAM / EXPO
+
+def _sec_ram(ctx):
+    """RAM / EXPO"""
+    ram, board, T, F, add = ctx.ram, ctx.board, ctx.T, ctx.F, ctx.add
+
     T("crash", "mem", "apps")
     if ram:
         speeds = [int(m.get("configured") or m.get("rated") or 0) for m in ram]
@@ -564,9 +620,10 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
         if ddr5 and top_speed >= 5600:
             origin = "velocidade configurada" if known_cfg else "velocidade nominal do pente (a configurada não foi lida)"
             F(Finding("warn", f"Memória rodando/anunciada a {top_speed} MT/s ({origin})",
-                      "Acima do padrão DDR5 (≈4800 a 5600), o perfil EXPO/XMP costuma estar ativo. "
-                      "Em AM5, esses perfis são uma causa comum de instabilidade.",
-                      "Teste com EXPO/DOCP desativado por 2 a 3 dias."))
+                      "Acima do padrão DDR5 (≈4800 a 5600), o perfil XMP/EXPO costuma estar ativo."
+                      + (" Em CPUs Ryzen 7000/9000 (AM5), esses perfis são uma causa comum de instabilidade."
+                         if re.search(r"Ryzen\s+\d\s+[79]\d{3}", str(board.get("cpu") or "")) else ""),
+                      "Teste com XMP/EXPO/DOCP desativado por 2 a 3 dias."))
             if known_cfg:
                 add("ram", 8, f"Memória configurada a {top_speed} MT/s (perfil EXPO/XMP provável)")
         if len({(m.get("part"), m.get("gb")) for m in ram}) > 1:
@@ -574,18 +631,36 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
                       "; ".join(f"{m.get('slot')}: {m.get('part')} {m.get('gb')}GB" for m in ram),
                       "Pentes de modelos diferentes aumentam o risco de instabilidade."))
 
-    # ---------------------------------------------------------------- WHEA
+
+def _sec_whea(ctx):
+    """WHEA"""
+    raw, T, F, add = ctx.raw, ctx.T, ctx.F, ctx.add
+
     T("crash", "hw")
-    whea = as_list(raw.get("ev_whea"))
+    events = as_list(raw.get("ev_whea"))
+    corrected = [e for e in events if e.get("id") in WHEA_CORRECTED_IDS]
+    whea = [e for e in events if e.get("id") not in WHEA_CORRECTED_IDS]
     if whea:
         F(Finding("crit", f"{len(whea)} erros de hardware reportados pelo Windows (WHEA)",
                   "\n".join(f"{fmt_dt(parse_ts(e.get('t')))}: {e.get('m', '')[:160]}" for e in whea[:4]),
                   "Erros WHEA indicam CPU, memória ou barramento PCIe reportando falha ao Windows."))
         add("hw", 20, f"{len(whea)} eventos WHEA")
-    else:
+    if corrected:
+        many = len(corrected) >= 20
+        F(Finding("warn" if many else "info", f"{len(corrected)} erros de hardware corrigidos automaticamente (WHEA)",
+                  "\n".join(f"{fmt_dt(parse_ts(e.get('t')))}: {e.get('m', '')[:160]}" for e in corrected[:3]),
+                  "Erros corrigidos são comuns e o hardware se recuperou sozinho; muitos em pouco tempo indicam "
+                  "instabilidade (RAM, PCIe ou overclock)." if many else ""))
+        if many:
+            add("hw", 4, f"{len(corrected)} erros WHEA corrigidos")
+    if not events:
         F(Finding("ok", "Nenhum erro de hardware WHEA registrado"))
 
-    # ---------------------------------------------------------------- discos
+
+def _sec_disks(ctx):
+    """Discos"""
+    raw, T, F, add = ctx.raw, ctx.T, ctx.F, ctx.add
+
     T("disk", "crash", "perf", "update")
     bad_disk = False
     for d in as_list(raw.get("disks")):
@@ -629,8 +704,13 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
     if dumps:
         F(Finding("info", f"Em {len(dumps)} quedas o Windows não conseguiu gravar o dump completo",
                   "Costuma acontecer quando o sistema já está muito instável no momento da falha."))
+    ctx.low_c = low_c
 
-    # ---------------------------------------------------------------- travamentos de programas
+
+def _sec_apps(ctx):
+    """Travamentos de programas"""
+    raw, T, F, add = ctx.raw, ctx.T, ctx.F, ctx.add
+
     T("apps", "mem", "crash")
     apps = as_list(raw.get("ev_apps"))
     if apps:
@@ -667,7 +747,12 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
                   "Mais frequentes: " + ", ".join(f"{k} ×{n}" for k, n in hc.most_common(6)),
                   "Programas que congelam com frequência costumam estar sobrecarregados (CPU/RAM/disco) ou com bug."))
 
-    # ---------------------------------------------------------------- GPU, memória, drivers
+
+def _sec_gpu(ctx):
+    """GPU, memória, drivers"""
+    raw, now, T, F, add = ctx.raw, ctx.now, ctx.T, ctx.F, ctx.add
+    codes = ctx.codes
+
     T("gpu", "video", "apps", "crash")
     gev = as_list(raw.get("ev_gpu"))
     tdr = [e for e in gev if e.get("id") == 4101 or re.search(r"timeout|TDR|reset", e.get("m", ""), re.I)]
@@ -701,7 +786,11 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
                   "Atualize ou reinstale o driver desses dispositivos."))
         add("driver", 4, f"{len(pnp)} dispositivos com problema")
 
-    # ---------------------------------------------------------------- desempenho agora
+
+def _sec_perf(ctx):
+    """Desempenho agora"""
+    raw, now, osd, T, F, add = ctx.raw, ctx.now, ctx.osd, ctx.T, ctx.F, ctx.add
+
     perf = raw.get("perf") or {}
     T("perf", "mem")
     tot_kb, free_kb = float(osd.get("ramKb") or 0), float(osd.get("ramFreeKb") or 0)
@@ -765,11 +854,15 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
         elif n >= 12:
             add("startup", 6, f"{n} programas na inicialização")
 
-    # ---------------------------------------------------------------- temperatura recente (monitor)
+
+def _sec_thermal(ctx):
+    """Temperatura recente (monitor)"""
+    recent, T, F, add = ctx.recent, ctx.T, ctx.F, ctx.add
+
     T("thermal", "perf", "power")
     if recent and recent.get("rows", 0) >= 30:
         cpu_t, gpu_t = recent.get("cpu.temp"), recent.get("nv0.temp")
-        hours = recent.get("rows", 0) * recent.get("interval_s", 5) / 3600
+        hours = recent.get("hours") or recent.get("rows", 0) * recent.get("interval_s", 5) / 3600
         for label, t, warn, crit, pts in (("CPU", cpu_t, 88, 95, (14, 25)), ("GPU", gpu_t, 85, 92, (10, 20))):
             if not t:
                 continue
@@ -783,7 +876,11 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
         F(Finding("info", "Sem dados suficientes de temperatura do monitor",
                   "Deixe o monitor rodando algumas horas (inclusive durante o problema) para avaliar o calor.", ""))
 
-    # ---------------------------------------------------------------- segurança
+
+def _sec_security(ctx):
+    """Segurança"""
+    raw, T, F, add = ctx.raw, ctx.T, ctx.F, ctx.add
+
     T("security", "perf")
     sec = raw.get("security") or {}
     if sec:
@@ -810,24 +907,20 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
                   "Abra Segurança do Windows > Proteção contra vírus > Histórico de proteção e remova o que estiver pendente."))
         add("security", 15, f"{len(threats)} detecção(ões) de ameaça")
 
-    # ---------------------------------------------------------------- Windows e BIOS
+
+def _sec_os(ctx):
+    """Windows e BIOS"""
+    raw, now, osd, board, build, T, F, add = ctx.raw, ctx.now, ctx.osd, ctx.board, ctx.build, ctx.T, ctx.F, ctx.add
+
     T("os", "crash", "update", "apps")
     ring = str(osd.get("ring") or "").strip().lower()
     insider = str(osd.get("flight") or "").strip().lower() in ("1", "true") or ring in (
         "dev", "beta", "canary", "releasepreview", "rp", "wis", "wif", "external", "internal")
-    try:
-        bnum = int(build)
-    except ValueError:
-        bnum = 0
     if insider:
         F(Finding("warn", f"Windows em canal Insider ({osd.get('ring') or osd.get('branch') or 'teste'}) — build {build}",
                   "Builds de teste podem trazer bugs de kernel e drivers.",
                   "Se os problemas continuarem depois de corrigir o resto, considere uma versão estável."))
         add("os", 8, f"Windows Insider (build {build})")
-    elif bnum > 26200:
-        F(Finding("info", f"Build {build} é mais nova que as versões estáveis que conheço (26100/26200)",
-                  "Pode ser uma build de pré-lançamento. Confira em 'winver' e em Windows Update.", ""))
-        add("os", 4, f"build {build} possivelmente de pré-lançamento")
     T("crash")
     bd = parse_ts(board.get("biosDate")) if board else None
     if bd and (now - bd).days > 365:
@@ -840,8 +933,14 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
     if pw.get("fastStartup") == 1:
         F(Finding("info", "Inicialização rápida do Windows está ativada", "Ela mantém o estado do kernel/drivers entre desligamentos.",
                   "Para testes de estabilidade, desative (Opções de energia > Escolher a função dos botões)."))
+    ctx.pw = pw
 
-    # ---------------------------------------------------------------- Windows Update
+
+def _sec_update(ctx):
+    """Windows Update"""
+    raw, now, T, F, add = ctx.raw, ctx.now, ctx.T, ctx.F, ctx.add
+    low_c, pw = ctx.low_c, ctx.pw
+
     T("update")
     upd = raw.get("update") or {}
     if str(upd.get("wuStart")).lower() == "disabled":
@@ -864,7 +963,11 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
     if hf and (now - max(hf)).days > 120:
         F(Finding("info", f"Última atualização instalada há {(now - max(hf)).days} dias", "", "Rode o Windows Update."))
 
-    # ---------------------------------------------------------------- rede
+
+def _sec_net(ctx):
+    """Rede"""
+    raw, T, F, add = ctx.raw, ctx.T, ctx.F, ctx.add
+
     T("net")
     net = raw.get("net") or {}
     if net:
@@ -930,7 +1033,11 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
         elif net.get("dnsOk"):
             F(Finding("ok", f"DNS funcionando ({net.get('dnsMs')} ms)"))
 
-    # ---------------------------------------------------------------- histórico do monitor antes das quedas
+
+def _sec_history(ctx):
+    """Histórico do monitor antes das quedas"""
+    history_info, T, F, add = ctx.history_info, ctx.T, ctx.F, ctx.add
+
     T("thermal", "crash", "power")
     hist = history_info or []
     if hist:
@@ -954,7 +1061,12 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
             F(Finding("ok" if mx < 85 else "warn", f"RAM em uso antes das quedas: máx. {mx:.0f}%",
                       "Falta de memória é improvável." if mx < 85 else "Uso alto de memória no momento da queda."))
 
-    # ---------------------------------------------------------------- marco de comparação
+
+def _sec_milestone(ctx):
+    """Marco de comparação"""
+    now, milestone, T, F = ctx.now, ctx.milestone, ctx.T, ctx.F
+    power = ctx.power
+
     T("crash", "power", "mem")
     if milestone and milestone.get("ts"):
         mt = parse_ts(milestone["ts"])
@@ -972,20 +1084,34 @@ def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", 
                           f"Nos 7 dias antes da mudança: {len(before)} queda(s) (≈ {len(before) / 168 * 24:.1f}/dia). "
                           f"Depois: ≈ {len(after) / max(hours, 1) * 24:.1f}/dia.", ""))
 
-    # ---------------------------------------------------------------- foco do cenário e hipóteses
-    focus = SCENARIOS[scenario][1]
-    for f in rep.findings:
-        f.tags = set(f.tags)
+
+def _finish(ctx):
+    """Separa achados do foco dos demais e ordena as hipóteses."""
+    rep = ctx.rep
+    focus = SCENARIOS[ctx.scenario][1]
     rep.findings.sort(key=lambda f: SEV_ORDER[f.sev])
     if focus is None:
         rep.relevant, rep.others = list(rep.findings), []
     else:
         rep.relevant = [f for f in rep.findings if f.tags & focus]
         rep.others = [f for f in rep.findings if not (f.tags & focus)]
-    ranked = sorted(((k, HYP_NAMES[k], score[k], evid[k], HYP_ADVICE[k]) for k in HYP_NAMES
-                     if score[k] > 0 and (focus is None or HYP_TAGS[k] & focus)), key=lambda h: -h[2])
+    ranked = sorted((Hypothesis(k, HYP_NAMES[k], ctx.score[k], ctx.evid[k], HYP_ADVICE[k]) for k in HYP_NAMES
+                     if ctx.score[k] > 0 and (focus is None or HYP_TAGS[k] & focus)), key=lambda h: -h.score)
     rep.hypotheses = ranked
     if ranked:
-        s = ranked[0][2]
+        s = ranked[0].score
         rep.confidence = "alta" if s >= 30 else "média" if s >= 18 else "baixa"
     return rep
+
+
+_SECTIONS = (_sec_system, _sec_outages, _sec_bsod, _sec_memdiag, _sec_ram, _sec_whea, _sec_disks, _sec_apps, _sec_gpu, _sec_perf, _sec_thermal, _sec_security, _sec_os, _sec_update, _sec_net, _sec_history, _sec_milestone)
+
+
+def analyze(raw, history_info=None, milestone=None, now=None, scenario="geral", recent=None):
+    """Roda todas as seções de análise e devolve o Report."""
+    now = now or dt.datetime.now()
+    scenario = scenario if scenario in SCENARIOS else "geral"
+    ctx = _Ctx(raw, history_info, milestone, now, scenario, recent)
+    for section in _SECTIONS:
+        section(ctx)
+    return _finish(ctx)

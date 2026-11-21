@@ -1,6 +1,7 @@
 """Aba Diagnóstico: análise completa com hipóteses, ferramentas de reparo e atalhos do Windows."""
 import datetime as dt
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import history
 from cmd_tab import CommandsTab
 from sensors import is_admin
 
+log = logging.getLogger("pcmonitor")
 SEV_COLOR = {"crit": "#f87171", "warn": "#facc15", "info": "#9aa3b5", "ok": "#4ade80"}
 SEV_ICON = {"crit": "✖", "warn": "▲", "info": "ℹ", "ok": "✔"}
 
@@ -37,6 +39,7 @@ class DiagThread(QThread):
             recent = history.recent_stats(config.history_dir(), 24)
             self.done.emit(diagnostics.analyze(raw, hist, self.milestone, scenario=self.scenario, recent=recent), raw)
         except Exception as e:  # noqa: BLE001
+            log.exception("Falha no diagnóstico")
             self.failed.emit(str(e))
 
 
@@ -160,6 +163,14 @@ class DiagnosticsTab(QWidget):
             msg += "<p><b>Sem administrador:</b> alguns dados (SMART dos discos) podem faltar. Abra com o executar.bat.</p>"
         self.detail.setHtml(msg)
 
+    def shutdown(self):
+        """Cancela a coleta em andamento e espera a thread terminar (chamado ao sair do programa)."""
+        if self.thread and self.thread.isRunning():
+            diagnostics.cancel()
+            self.thread.wait(3000)
+        if self.proc is not None:
+            self.proc.kill()
+
     def _scn_changed(self):
         self.cfg["diag_scenario"] = self.cb_scn.currentData()
         self.on_change()
@@ -199,7 +210,7 @@ class DiagnosticsTab(QWidget):
         self.list.clear()
         top = report.top()
         if top:
-            it = QListWidgetItem(f"★ Causa mais provável ({report.confidence}): {top[1]}")
+            it = QListWidgetItem(f"★ Causa mais provável ({report.confidence}): {top.name}")
             it.setForeground(QColor("#4cc9f0"))
             f = it.font()
             f.setBold(True)
@@ -259,13 +270,13 @@ class DiagnosticsTab(QWidget):
     def _hyp_html(self):
         r = self.report
         t = r.top()
-        html = (f"<h3>★ {_esc(t[1])}</h3><p><b>Confiança:</b> {r.confidence} (pontos: {t[2]})</p>"
-                "<p><b>Evidências encontradas:</b></p><ul>" + "".join(f"<li>{_esc(e)}</li>" for e in t[3]) + "</ul>"
-                "<p><b>O que fazer, nesta ordem:</b></p><ol>" + "".join(f"<li>{_esc(a)}</li>" for a in t[4]) + "</ol>")
-        others = [h for h in r.hypotheses[1:] if h[2] > 0]
+        html = (f"<h3>★ {_esc(t.name)}</h3><p><b>Confiança:</b> {r.confidence} (pontos: {t.score})</p>"
+                "<p><b>Evidências encontradas:</b></p><ul>" + "".join(f"<li>{_esc(e)}</li>" for e in t.evidence) + "</ul>"
+                "<p><b>O que fazer, nesta ordem:</b></p><ol>" + "".join(f"<li>{_esc(a)}</li>" for a in t.advice) + "</ol>")
+        others = [h for h in r.hypotheses[1:] if h.score > 0]
         if others:
             html += "<p><b>Outras hipóteses (menos prováveis):</b></p><ul>" + "".join(
-                f"<li>{_esc(h[1])} — pontos: {h[2]}<br><small>{_esc('; '.join(h[3]))}</small></li>" for h in others) + "</ul>"
+                f"<li>{_esc(h.name)} — pontos: {h.score}<br><small>{_esc('; '.join(h.evidence))}</small></li>" for h in others) + "</ul>"
         html += ("<p><small>É uma estimativa baseada em padrões do registro do Windows, não uma certeza. "
                  "Confirme com os testes indicados.</small></p>")
         return html
@@ -289,6 +300,7 @@ class DiagnosticsTab(QWidget):
                 json.dump(self.raw, f, indent=1, ensure_ascii=False)
             return config.diag_base_dir(self.cfg)
         except OSError as e:
+            log.error("Falha ao salvar o diagnóstico automaticamente: %s", e)
             self.lb_status.setText(f"Não foi possível salvar automaticamente: {e}")
             return ""
 
@@ -321,8 +333,11 @@ class DiagnosticsTab(QWidget):
             return
         path, _ = QFileDialog.getSaveFileName(self, "Salvar relatório", self._default_name("txt"), "Texto (*.txt)")
         if path:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(self.report.to_text())
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(self.report.to_text())
+            except OSError as e:
+                QMessageBox.warning(self, "PC Monitor", f"Não foi possível salvar: {e}")
 
     def copy_report(self):
         if self.report:
@@ -334,8 +349,11 @@ class DiagnosticsTab(QWidget):
             return
         path, _ = QFileDialog.getSaveFileName(self, "Salvar dados brutos", self._default_name("json"), "JSON (*.json)")
         if path:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(self.raw, f, indent=1, ensure_ascii=False)
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(self.raw, f, indent=1, ensure_ascii=False)
+            except OSError as e:
+                QMessageBox.warning(self, "PC Monitor", f"Não foi possível salvar: {e}")
 
     # ---- marco
     def _show_milestone(self):
@@ -348,7 +366,7 @@ class DiagnosticsTab(QWidget):
             self.lb_mile.setText("Nenhum marco definido. Use depois de uma mudança (EXPO desativado, BIOS nova, driver…).")
 
     def set_milestone(self):
-        note, ok = QInputDialog.getText(self, "Marcar mudança", "O que você mudou?", text="EXPO/DOCP desativado")
+        note, ok = QInputDialog.getText(self, "Marcar mudança", "O que você mudou? (ex.: BIOS atualizada, driver reinstalado, EXPO desativado)")
         if ok:
             self.cfg["milestone"] = {"ts": dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "note": note.strip()}
             self._show_milestone()
