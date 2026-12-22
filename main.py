@@ -62,9 +62,10 @@ class SensorThread(QThread):
     sampled = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, interval_getter):
+    def __init__(self, interval_getter, claude_cfg=None):
         super().__init__()
         self._interval = interval_getter
+        self._claude_cfg = claude_cfg
         self._stop = False
 
     def stop(self):
@@ -81,7 +82,7 @@ class SensorThread(QThread):
 
     def run(self):
         try:
-            col = Collector()
+            col = Collector(self._claude_cfg)
         except Exception as e:  # noqa: BLE001
             log.exception("Falha ao iniciar os sensores")
             self.failed.emit(str(e))
@@ -134,7 +135,7 @@ class Controller(QObject):
         self.tray.show()
 
         self.sync_widgets()
-        self.thread = SensorThread(lambda: self.cfg["interval_ms"])
+        self.thread = SensorThread(lambda: self.cfg["interval_ms"], lambda: self.cfg.get("claude"))
         self.thread.catalog_ready.connect(self.on_catalog)
         self.thread.sampled.connect(self.on_sample)
         self.thread.failed.connect(lambda m: self.tray.showMessage("PC Monitor", f"Falha ao iniciar sensores: {m}",
@@ -183,6 +184,7 @@ class Controller(QObject):
                 mw.open_settings.connect(self.open_settings)
                 mw.hide_requested.connect(lambda wid: self.set_visible(wid, False))
                 mw.lock_toggled.connect(self.on_lock)
+                mw.top_toggled.connect(self.on_top)
                 self.widgets[wc["id"]] = mw
             else:
                 mw.wcfg = wc
@@ -203,6 +205,15 @@ class Controller(QObject):
         for w in self.cfg["widgets"]:
             if w["id"] == wid:
                 w["locked"] = bool(locked)
+        self.queue_save()
+        if self.settings:
+            self.settings.rebuild_all()
+
+    def on_top(self, wid, on_top):
+        for w in self.cfg["widgets"]:
+            if w["id"] == wid:
+                w["always_on_top"] = bool(on_top)
+        self.sync_widgets()
         self.queue_save()
         if self.settings:
             self.settings.rebuild_all()

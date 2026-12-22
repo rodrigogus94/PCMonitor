@@ -1,4 +1,4 @@
-"""Widget flutuante: janela sem borda, sempre no topo, arrastável, com cantos magnéticos."""
+"""Widget flutuante: janela sem borda, (opcionalmente) sempre à frente, arrastável, com cantos magnéticos."""
 from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QMenu, QWidget
@@ -14,16 +14,22 @@ class MonitorWidget(QWidget):
     open_settings = Signal(str)
     hide_requested = Signal(str)
     lock_toggled = Signal(str, bool)
+    top_toggled = Signal(str, bool)
 
     def __init__(self, wcfg, app_cfg, catalog):
-        flags = (Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus)
+        self._top_applied = bool(wcfg.get("always_on_top", True))
+        self._ct_applied = bool(wcfg.get("click_through"))
+        flags = Qt.Tool | Qt.FramelessWindowHint | Qt.WindowDoesNotAcceptFocus
+        if self._top_applied:
+            flags |= Qt.WindowStaysOnTopHint
+        if self._ct_applied:
+            flags |= Qt.WindowTransparentForInput
         super().__init__(None, flags)
         self.wcfg, self.app_cfg, self.catalog = wcfg, app_cfg, catalog
         self.values = {}
         self._rows = []
         self._wmax = 0
         self._drag = None
-        self._ct_applied = None
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setWindowTitle(wcfg.get("name", "PC Monitor"))
@@ -33,14 +39,14 @@ class MonitorWidget(QWidget):
     def apply_config(self, first=False):
         self._wmax = 0
         want_ct = bool(self.wcfg.get("click_through"))
-        if self._ct_applied is not None and want_ct != self._ct_applied:
+        want_top = bool(self.wcfg.get("always_on_top", True))
+        if want_ct != self._ct_applied or want_top != self._top_applied:
             was_visible = self.isVisible()
             self.setWindowFlag(Qt.WindowTransparentForInput, want_ct)
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, want_top)
+            self._ct_applied, self._top_applied = want_ct, want_top
             if was_visible:
-                self.show()
-        elif first and want_ct:
-            self.setWindowFlag(Qt.WindowTransparentForInput, True)
-        self._ct_applied = want_ct
+                self.show()       # trocar flags esconde a janela; mostra de novo sem roubar o foco
         self.setWindowTitle(self.wcfg.get("name", "PC Monitor"))
         self.set_values(self.values)
         if first:
@@ -206,6 +212,10 @@ class MonitorWidget(QWidget):
         act.setCheckable(True)
         act.setChecked(locked)
         act.toggled.connect(lambda c: self.lock_toggled.emit(self.wcfg["id"], c))
+        on_top = menu.addAction("Sempre à frente")
+        on_top.setCheckable(True)
+        on_top.setChecked(bool(self.wcfg.get("always_on_top", True)))
+        on_top.toggled.connect(lambda c: self.top_toggled.emit(self.wcfg["id"], c))
         menu.addSeparator()
         menu.addAction("Ocultar este widget", lambda: self.hide_requested.emit(self.wcfg["id"]))
         menu.exec(e.globalPos())

@@ -27,6 +27,13 @@ o que facilita atualizar depois com `git pull`.
   abrir configurações. Duplo clique abre as configurações daquele widget.
 - **Aba Widgets:** crie quantos widgets quiser, cada um com suas informações, ordem, tamanho, opacidade, cor,
   layout vertical ou horizontal, barras e título. Botões ↖ ↗ ↙ ↘ levam o widget ao canto de qualquer tela.
+- **Sempre à frente:** cada widget tem a opção **Sempre à frente** (aba Widgets, ou clique direito no widget).
+  Desmarcada, o widget continua na tela, mas outras janelas podem ficar por cima dele.
+- **Uso do Claude Code:** na lista de métricas aparece o grupo **Claude Code (uso)**, com o **bloco de 5 horas**
+  (tokens, % e quando reinicia) e os **últimos 7 dias** (tokens e %). Os números vêm dos registros locais em
+  `~/.claude/projects` (nada sai do PC). O Claude não grava o seu limite real no computador, então a porcentagem
+  usa o limite que você informar na aba **Geral** ou, em *Automático*, o seu maior uso anterior. Contam entrada,
+  saída e criação de cache; a leitura de cache fica de fora.
 - **Aba Ao vivo:** todas as leituras disponíveis agora, com busca.
 - **Aba Geral:** intervalo de atualização, limites de cor (verde/amarelo/vermelho), alertas na bandeja,
   histórico e iniciar com o Windows.

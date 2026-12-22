@@ -109,8 +109,11 @@ class SettingsWindow(QWidget):
         self.cb_ct = QCheckBox("Clique atravessa")
         self.cb_ct.setToolTip("O widget deixa de receber cliques (o mouse passa para a janela de baixo). "
                               "Para desfazer, desmarque aqui.")
-        for cb, key in ((self.cb_bars, "bars"), (self.cb_title, "title"),
-                        (self.cb_locked, "locked"), (self.cb_ct, "click_through")):
+        self.cb_top = QCheckBox("Sempre à frente")
+        self.cb_top.setToolTip("Marcado: o widget fica por cima de todas as janelas. "
+                               "Desmarcado: ele continua na tela, mas outras janelas podem cobri-lo.")
+        for cb, key in ((self.cb_bars, "bars"), (self.cb_title, "title"), (self.cb_locked, "locked"),
+                        (self.cb_ct, "click_through"), (self.cb_top, "always_on_top")):
             cb.toggled.connect(lambda c, k=key: self._set(k, c))
             flags.addWidget(cb)
         form.addRow("Opções", flags)
@@ -254,6 +257,7 @@ class SettingsWindow(QWidget):
         self.cb_title.setChecked(bool(w.get("title", True)))
         self.cb_locked.setChecked(bool(w.get("locked", False)))
         self.cb_ct.setChecked(bool(w.get("click_through", False)))
+        self.cb_top.setChecked(bool(w.get("always_on_top", True)))
         self._paint_accent(w.get("accent", "#4cc9f0"))
         self._sync_tree_checks()
         self._loading = False
@@ -431,6 +435,25 @@ class SettingsWindow(QWidget):
         f3.addRow("", btn)
         lay.addWidget(g3)
 
+        g5 = QGroupBox("Uso do Claude Code (métricas \"Claude…\" nos widgets)")
+        f5 = QFormLayout(g5)
+        self.sp_c5, self.sp_c7 = QDoubleSpinBox(), QDoubleSpinBox()
+        for sp, key in ((self.sp_c5, "limit_5h"), (self.sp_c7, "limit_7d")):
+            sp.setRange(0, 10000)
+            sp.setDecimals(1)
+            sp.setSingleStep(0.5)
+            sp.setSuffix(" M tokens")
+            sp.setSpecialValueText("Automático")
+            sp.valueChanged.connect(lambda v, k=key: self._gset(("claude", k), int(round(v * 1e6))))
+        f5.addRow("Limite do bloco de 5 h", self.sp_c5)
+        f5.addRow("Limite de 7 dias", self.sp_c7)
+        note = QLabel("Lido dos registros locais do Claude Code (nada sai do PC). O Claude não grava o seu limite "
+                      "real no computador: informe um valor para a porcentagem, ou deixe em Automático para "
+                      "comparar com o seu maior uso anterior. Conta entrada, saída e criação de cache.")
+        note.setWordWrap(True)
+        f5.addRow(note)
+        lay.addWidget(g5)
+
         g4 = QGroupBox("Sistema")
         v4 = QVBoxLayout(g4)
         self.cb_auto = QCheckBox("Iniciar com o Windows")
@@ -509,6 +532,8 @@ class SettingsWindow(QWidget):
         self.cb_log.setChecked(bool(c["logging"]["enabled"]))
         self.sp_li.setValue(int(c["logging"]["interval_s"]))
         self.sp_lr.setValue(int(c["logging"]["retention_days"]))
+        self.sp_c5.setValue(int(c["claude"].get("limit_5h") or 0) / 1e6)
+        self.sp_c7.setValue(int(c["claude"].get("limit_7d") or 0) / 1e6)
         self.cb_auto.setChecked(bool(c.get("start_with_windows")))
         self._loading = False
         self.update_status()

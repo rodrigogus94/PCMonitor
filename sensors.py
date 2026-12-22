@@ -12,6 +12,8 @@ from typing import Optional
 
 import psutil
 
+import claude_usage
+
 try:
     import pynvml  # pacote nvidia-ml-py
 except Exception:  # noqa: BLE001
@@ -66,6 +68,8 @@ def format_value(m, v):
             return f"{d}d {h}h {mi:02d}m" if d else f"{h}h {mi:02d}m"
         if u == "%":
             return f"{v:.1f}%" if v < 10 else f"{v:.0f}%"
+        if u == "tok":
+            return f"{v / 1e6:.2f}M" if v >= 1e6 else f"{v / 1e3:.0f}k" if v >= 1e3 else f"{v:.0f}"
         if u == "°C":
             return f"{v:.0f} °C"
         if u == "GB":
@@ -101,8 +105,9 @@ def _lhm_group(hw_type):
 
 
 class Collector:
-    def __init__(self):
+    def __init__(self, claude_cfg=None):
         self.catalog = {}
+        self._claude = None
         self.lhm_error = None
         self.nv_error = None
         self._tick = 0
@@ -122,6 +127,7 @@ class Collector:
         self._build_base()
         self._init_nvml()
         self._init_lhm()
+        self._init_claude(claude_cfg or (lambda: {}))
         if sys.platform == "win32":
             self._add(Metric("sys.since_crash", "Tempo sem queda (desde o último reinício inesperado)",
                              "Sem queda há", "s", "Sistema", alert=False))
@@ -171,6 +177,22 @@ class Collector:
             name = p.mountpoint.rstrip("\\/") or p.mountpoint
             self._add(Metric(mid, f"Disco {name} · espaço usado", f"Disco {name}", "%", "Disco", 100))
             self._parts.append((mid, p.mountpoint))
+
+    # ------------------------------------------------------------------ Claude Code
+    def _init_claude(self, cfg_getter):
+        usage = claude_usage.ClaudeUsage(cfg_getter)
+        if not usage.available():
+            return        # Claude Code não está instalado/usado neste PC: não mostra as métricas
+        self._claude = usage
+        g = "Claude Code (uso)"
+        self._add(Metric("claude.5h.pct", "Claude · bloco de 5 h (% do limite)", "Claude 5h", "%", g, 100))
+        self._add(Metric("claude.5h.tokens", "Claude · bloco de 5 h (tokens)", "Claude 5h tokens", "tok", g,
+                         alert=False))
+        self._add(Metric("claude.5h.reset", "Claude · bloco de 5 h reinicia em", "Claude 5h reinicia", "s", g,
+                         alert=False))
+        self._add(Metric("claude.7d.pct", "Claude · últimos 7 dias (% do limite)", "Claude 7d", "%", g, 100))
+        self._add(Metric("claude.7d.tokens", "Claude · últimos 7 dias (tokens)", "Claude 7d tokens", "tok", g,
+                         alert=False))
 
     # ------------------------------------------------------------------ NVIDIA
     def _init_nvml(self):
@@ -406,6 +428,8 @@ class Collector:
         v["proc.top"] = self._top_text
         self._sample_nv(v)
         self._sample_lhm(v)
+        if self._claude:
+            v.update(self._claude.values())
         return v
 
     def close(self):

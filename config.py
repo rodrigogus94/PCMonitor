@@ -61,6 +61,7 @@ def new_widget(name="Widget"):
         "title": True,
         "locked": False,
         "click_through": False,
+        "always_on_top": True,  # False: outras janelas podem ficar por cima do widget
         "accent": "#4cc9f0",
     }
 
@@ -70,6 +71,8 @@ DEFAULT = {
     "thresholds": {"temp": [75, 88], "pct": [80, 95]},
     "alerts": {"enabled": True, "temp_c": 90, "ram_pct": 95, "cooldown_s": 300},
     "logging": {"enabled": True, "interval_s": 5, "retention_days": 30},
+    # Uso do Claude Code (lido dos registros locais). Limites em tokens; 0 = automático (seu maior uso anterior).
+    "claude": {"dir": None, "limit_5h": 0, "limit_7d": 0},
     "start_with_windows": False,
     "diag_scenario": "geral",
     "diag_dir": None,        # pasta-base dos relatórios salvos (None = Documentos/PCMonitor)
@@ -127,6 +130,8 @@ def load():
         _backup_bad_config(path)
         cfg = copy.deepcopy(DEFAULT)
     _valid_thresholds(cfg)
+    if not isinstance(cfg.get("claude"), dict):
+        cfg["claude"] = copy.deepcopy(DEFAULT["claude"])
     widgets = []
     for w in cfg.get("widgets") or []:
         if isinstance(w, dict):
