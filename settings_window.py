@@ -437,6 +437,11 @@ class SettingsWindow(QWidget):
 
         g5 = QGroupBox("Uso do Claude Code (métricas \"Claude…\" nos widgets)")
         f5 = QFormLayout(g5)
+        self.cb_api = QCheckBox("Consultar o servidor da Anthropic (mesmos números do VS Code)")
+        self.cb_api.setToolTip("Usa o token de login do Claude Code (lido só em memória) para pedir a % de uso e a hora "
+                               "do reset. Desmarcado, o programa só estima pelos registros locais.")
+        self.cb_api.toggled.connect(lambda c: self._gset(("claude", "use_api"), c))
+        f5.addRow(self.cb_api)
         self.sp_c5, self.sp_c7 = QDoubleSpinBox(), QDoubleSpinBox()
         for sp, key in ((self.sp_c5, "limit_5h"), (self.sp_c7, "limit_7d")):
             sp.setRange(0, 10000)
@@ -447,9 +452,10 @@ class SettingsWindow(QWidget):
             sp.valueChanged.connect(lambda v, k=key: self._gset(("claude", k), int(round(v * 1e6))))
         f5.addRow("Limite do bloco de 5 h", self.sp_c5)
         f5.addRow("Limite de 7 dias", self.sp_c7)
-        note = QLabel("Lido dos registros locais do Claude Code (nada sai do PC). O Claude não grava o seu limite "
-                      "real no computador: informe um valor para a porcentagem, ou deixe em Automático para "
-                      "comparar com o seu maior uso anterior. Conta entrada, saída e criação de cache.")
+        note = QLabel("Com a consulta ao servidor, a % e o reset são os reais da sua conta (inclui claude.ai e outros "
+                      "dispositivos) e os limites abaixo são ignorados. Os limites só valem se a consulta estiver "
+                      "desligada ou falhar: aí a % é estimada pelos registros locais (Automático = seu maior uso "
+                      "anterior). Os tokens vêm sempre dos registros locais e contam entrada, saída e criação de cache.")
         note.setWordWrap(True)
         f5.addRow(note)
         lay.addWidget(g5)
@@ -532,6 +538,7 @@ class SettingsWindow(QWidget):
         self.cb_log.setChecked(bool(c["logging"]["enabled"]))
         self.sp_li.setValue(int(c["logging"]["interval_s"]))
         self.sp_lr.setValue(int(c["logging"]["retention_days"]))
+        self.cb_api.setChecked(bool(c["claude"].get("use_api", True)))
         self.sp_c5.setValue(int(c["claude"].get("limit_5h") or 0) / 1e6)
         self.sp_c7.setValue(int(c["claude"].get("limit_7d") or 0) / 1e6)
         self.cb_auto.setChecked(bool(c.get("start_with_windows")))

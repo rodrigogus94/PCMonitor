@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -114,7 +115,78 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(self._total(), 120)
 
     def test_missing_folder_is_unavailable(self):
-        self.assertFalse(cu.ClaudeUsage(lambda: {}, folder=os.path.join(self.tmp.name, "nada")).available())
+        u = cu.ClaudeUsage(lambda: {}, folder=os.path.join(self.tmp.name, "nada"))
+        u._token_path = os.path.join(self.tmp.name, "sem-credenciais.json")
+        self.assertFalse(u.available())
+
+
+class ServerTests(unittest.TestCase):
+    SAMPLE = {"five_hour": {"utilization": 14.0, "resets_at": "2026-12-22T14:30:00+00:00"},
+              "seven_day": {"utilization": 3.0, "resets_at": "2026-12-24T05:00:00+00:00"},
+              "seven_day_opus": None}
+
+    def test_parse_limits(self):
+        lim = cu.parse_limits(self.SAMPLE)
+        self.assertEqual(lim["5h"][0], 14.0)
+        self.assertEqual(lim["7d"][1], dt.datetime(2026, 12, 24, 5, 0, tzinfo=UTC))
+
+    def test_parse_limits_ignores_garbage(self):
+        self.assertEqual(cu.parse_limits(None), {})
+        self.assertEqual(cu.parse_limits({"five_hour": {"utilization": "x", "resets_at": "y"}}), {})
+        self.assertEqual(cu.parse_limits({"seven_day": {"utilization": True, "resets_at": "2026-12-24T05:00:00Z"}}), {})
+
+    def test_from_server_gives_pct_and_countdown(self):
+        now = dt.datetime(2026, 12, 22, 13, 4, tzinfo=UTC)
+        v = cu.from_server(cu.parse_limits(self.SAMPLE), now)
+        self.assertEqual(v["claude.7d.pct"], 3.0)
+        self.assertEqual(v["claude.5h.reset"], 86 * 60)            # 1 h 26 min
+        self.assertAlmostEqual(v["claude.7d.reset"], (39 * 3600) + 56 * 60)   # até 24/12 05:00 UTC
+        self.assertRegex(v["claude.5h.reset_at"], r"^\d\d:\d\d$")
+
+    def test_expired_window_resets_to_zero(self):
+        now = dt.datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
+        v = cu.from_server(cu.parse_limits(self.SAMPLE), now)
+        self.assertEqual(v["claude.5h.pct"], 0.0)
+        self.assertIsNone(v["claude.5h.reset"])
+
+    def _creds(self, token="segredo", exp_ms=None, extra=None):
+        d = {"claudeAiOauth": {"accessToken": token, "expiresAt": exp_ms}}
+        path = os.path.join(self.tmp.name, "c.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        return path
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_read_token(self):
+        far = (time.time() + 3600) * 1000
+        self.assertEqual(cu.read_token(self._creds(exp_ms=far)), "segredo")
+
+    def test_expired_or_missing_token_is_not_used(self):
+        self.assertIsNone(cu.read_token(self._creds(exp_ms=(time.time() - 10) * 1000)))
+        self.assertIsNone(cu.read_token(os.path.join(self.tmp.name, "nada.json")))
+        self.assertIsNone(cu.read_token(self._creds(token="")))
+
+    def test_server_overrides_local_and_falls_back_when_stale(self):
+        u = cu.ClaudeUsage(lambda: {"use_api": True}, folder=self.tmp.name)
+        u._api_next = u._next = time.monotonic() + 1e6          # não dispara threads
+        u.ready = True
+        now = dt.datetime(2026, 12, 22, 13, 4, tzinfo=UTC)
+        self.assertEqual(u.values(now)["claude.source"], "Estimativa local")
+        u._limits, u._limits_t = cu.parse_limits(self.SAMPLE), time.monotonic()
+        v = u.values(now)
+        self.assertEqual((v["claude.source"], v["claude.7d.pct"]), ("Servidor", 3.0))
+        u._limits_t = time.monotonic() - cu.API_STALE_S - 1      # dado velho demais
+        self.assertEqual(u.values(now)["claude.source"], "Estimativa local")
+
+    def test_api_can_be_turned_off(self):
+        u = cu.ClaudeUsage(lambda: {"use_api": False}, folder=self.tmp.name)
+        u._api_next = u._next = time.monotonic() + 1e6
+        u.ready = True
+        u._limits, u._limits_t = cu.parse_limits(self.SAMPLE), time.monotonic()
+        self.assertEqual(u.values()["claude.source"], "Estimativa local")
 
 
 class FormatTests(unittest.TestCase):

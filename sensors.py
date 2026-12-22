@@ -190,9 +190,17 @@ class Collector:
                          alert=False))
         self._add(Metric("claude.5h.reset", "Claude · bloco de 5 h reinicia em", "Claude 5h reinicia", "s", g,
                          alert=False))
-        self._add(Metric("claude.7d.pct", "Claude · últimos 7 dias (% do limite)", "Claude 7d", "%", g, 100))
+        self._add(Metric("claude.5h.reset_at", "Claude · bloco de 5 h reinicia às", "Claude 5h reinicia às", "", g,
+                         text=True, alert=False))
+        self._add(Metric("claude.7d.pct", "Claude · limite semanal, 7 dias (%)", "Claude 7d", "%", g, 100))
         self._add(Metric("claude.7d.tokens", "Claude · últimos 7 dias (tokens)", "Claude 7d tokens", "tok", g,
                          alert=False))
+        self._add(Metric("claude.7d.reset", "Claude · limite semanal reinicia em", "Claude 7d reinicia", "s", g,
+                         alert=False))
+        self._add(Metric("claude.7d.reset_at", "Claude · limite semanal reinicia em (data/hora)",
+                         "Claude 7d reinicia em", "", g, text=True, alert=False))
+        self._add(Metric("claude.source", "Claude · origem dos dados (Servidor ou estimativa)", "Claude fonte", "",
+                         g, text=True, alert=False))
 
     # ------------------------------------------------------------------ NVIDIA
     def _init_nvml(self):

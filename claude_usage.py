@@ -6,8 +6,11 @@ tokens e a hora; aqui isso é somado em duas janelas:
   - últimos 7 dias: janela deslizante.
 Conta entrada + saída + criação de cache. A leitura de cache fica de fora (é barata e inflaria o total).
 
-ATENÇÃO: o Claude não grava no PC o seu limite real, então a porcentagem é relativa ao limite que você informa
-(ou, em automático, ao seu maior uso anterior). Os tokens e o tempo até o bloco virar são medidos de verdade.
+Os registros locais NÃO bastam para a porcentagem nem para a hora do reset: o limite é da conta (conta também
+o claude.ai e outros dispositivos) e o Claude não grava a % no PC. Por isso, quando permitido, o programa consulta
+o servidor da Anthropic (o mesmo endpoint que o VS Code usa) com o token de login do Claude Code. O token é lido
+só em memória, nunca é gravado nem registrado no log, e não é renovado aqui (o Claude Code é quem renova). Se a
+consulta falhar, usa-se a estimativa local (porcentagem relativa ao limite informado ou ao maior uso anterior).
 """
 import datetime as dt
 import json
@@ -15,6 +18,8 @@ import logging
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
 
 log = logging.getLogger("pcmonitor")
 
@@ -22,6 +27,10 @@ BLOCK = dt.timedelta(hours=5)
 WEEK = dt.timedelta(days=7)
 HISTORY = dt.timedelta(days=30)      # arquivos mais antigos que isso não são lidos
 REFRESH_S = 20
+API_URL = "https://api.anthropic.com/api/oauth/usage"
+API_EVERY_S = 120          # intervalo normal entre consultas ao servidor
+API_RETRY_S = 300          # depois de uma falha
+API_STALE_S = 900          # dado do servidor mais velho que isso não é mais usado
 
 
 def default_dir():
@@ -106,13 +115,83 @@ def summarize(events, now, limit_5h=0, limit_7d=0):
         "claude.5h.tokens": float(t5),
         "claude.5h.pct": min(999.0, t5 * 100.0 / lim5) if lim5 else None,
         "claude.5h.reset": reset,
+        "claude.5h.reset_at": reset_label(active[1], "5h") if active else None,
         "claude.7d.tokens": float(t7),
         "claude.7d.pct": min(999.0, t7 * 100.0 / lim7) if lim7 else None,
+        "claude.7d.reset": None,          # a data do reset semanal só o servidor sabe
+        "claude.7d.reset_at": None,
     }
 
 
-EMPTY = {"claude.5h.tokens": None, "claude.5h.pct": None, "claude.5h.reset": None,
-         "claude.7d.tokens": None, "claude.7d.pct": None}
+def credentials_path():
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    return os.path.join(base, ".credentials.json")
+
+
+def read_token(path=None, now=None):
+    """Token de acesso do Claude Code, só em memória. None se não existir ou já tiver expirado."""
+    try:
+        with open(path or credentials_path(), "r", encoding="utf-8") as f:
+            oauth = json.load(f).get("claudeAiOauth") or {}
+        token, exp = oauth.get("accessToken"), oauth.get("expiresAt")
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(token, str) or not token:
+        return None
+    if isinstance(exp, (int, float)) and exp / 1000 <= (now or time.time()) + 30:
+        return None                      # expirado: o Claude Code renova sozinho quando for usado
+    return token
+
+
+def parse_limits(data):
+    """Resposta do servidor -> {"5h": (%, reinício), "7d": (%, reinício)}; só o que veio válido."""
+    out = {}
+    if not isinstance(data, dict):
+        return out
+    for key, name in (("five_hour", "5h"), ("seven_day", "7d")):
+        item = data.get(key)
+        if not isinstance(item, dict):
+            continue
+        pct, reset = item.get("utilization"), _parse_ts(item.get("resets_at"))
+        if isinstance(pct, (int, float)) and not isinstance(pct, bool) and reset is not None:
+            out[name] = (float(pct), reset)
+    return out
+
+
+def fetch_limits(token, timeout=15):
+    req = urllib.request.Request(API_URL, headers={
+        "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20",
+        "Accept": "application/json", "User-Agent": "pcmonitor"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return parse_limits(json.load(r))
+
+
+def from_server(limits, now):
+    """Métricas a partir dos limites do servidor. Janela já vencida = 0% até a próxima consulta."""
+    v = {}
+    for name in ("5h", "7d"):
+        item = limits.get(name)
+        if not item:
+            continue
+        pct, reset = item
+        left = (reset - now).total_seconds()
+        v[f"claude.{name}.pct"] = pct if left > 0 else 0.0
+        v[f"claude.{name}.reset"] = left if left > 0 else None
+        v[f"claude.{name}.reset_at"] = reset_label(reset, name) if left > 0 else None
+    return v
+
+
+def reset_label(reset, name):
+    """Hora local do reset: '14:30' (5 h) ou 'qua 24/12 02:00' (7 dias)."""
+    local = reset.astimezone()
+    if name == "5h":
+        return local.strftime("%H:%M")
+    return ("seg", "ter", "qua", "qui", "sex", "sáb", "dom")[local.weekday()] + local.strftime(" %d/%m %H:%M")
+
+
+EMPTY = {"claude.5h.tokens": None, "claude.5h.pct": None, "claude.5h.reset": None, "claude.5h.reset_at": None,
+         "claude.7d.tokens": None, "claude.7d.pct": None, "claude.7d.reset": None, "claude.7d.reset_at": None,
+         "claude.source": None}
 
 
 class ClaudeUsage:
@@ -130,12 +209,17 @@ class ClaudeUsage:
         self._next = 0.0
         self._busy = False
         self.ready = False
+        self._token_path = None           # permite testar sem tocar no ~/.claude real
+        self._limits = {}                 # último retorno do servidor
+        self._limits_t = 0.0              # monotonic da última resposta boa
+        self._api_next = 0.0
+        self._api_busy = False
 
     def folder(self):
         return self._folder or (self._cfg() or {}).get("dir") or default_dir()
 
     def available(self):
-        return os.path.isdir(self.folder())
+        return os.path.isdir(self.folder()) or os.path.exists(self._token_path or credentials_path())
 
     # ---- leitura
     def refresh(self):
@@ -183,6 +267,36 @@ class ClaudeUsage:
         finally:
             self._busy = False
 
+    # ---- servidor
+    def _use_api(self):
+        return bool((self._cfg() or {}).get("use_api", True))
+
+    def poll_server(self):
+        """Uma consulta ao servidor. True se trouxe dados."""
+        token = read_token(self._token_path)
+        if not token:
+            log.info("Uso do Claude: sem token válido (o Claude Code renova ao ser usado); usando a estimativa local.")
+            return False
+        limits = fetch_limits(token)
+        if not limits:
+            return False
+        self._limits, self._limits_t = limits, time.monotonic()
+        return True
+
+    def _poll_safe(self):
+        ok = False
+        try:
+            ok = self.poll_server()
+        except urllib.error.HTTPError as e:
+            log.info("Uso do Claude: o servidor respondeu HTTP %s; usando a estimativa local.", e.code)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            log.info("Uso do Claude: consulta ao servidor falhou (%s); usando a estimativa local.", e)
+        except Exception:  # noqa: BLE001
+            log.exception("Falha inesperada ao consultar o uso do Claude")
+        finally:
+            self._api_next = time.monotonic() + (API_EVERY_S if ok else API_RETRY_S)
+            self._api_busy = False
+
     # ---- consulta
     def values(self, now=None):
         mono = time.monotonic()
@@ -190,12 +304,20 @@ class ClaudeUsage:
             self._next = mono + REFRESH_S
             self._busy = True
             threading.Thread(target=self._refresh_safe, daemon=True, name="claude-usage").start()
-        if not self.ready:
-            return dict(EMPTY)
+        if self._use_api() and not self._api_busy and mono >= self._api_next:
+            self._api_busy = True
+            threading.Thread(target=self._poll_safe, daemon=True, name="claude-usage-api").start()
         cfg = self._cfg() or {}
         now = now or dt.datetime.now(dt.timezone.utc)
-        with self._lock:
-            events = list(self._events.values())
-        cutoff = now - HISTORY
-        events = [e for e in events if e[0] > cutoff]
-        return summarize(events, now, int(cfg.get("limit_5h") or 0), int(cfg.get("limit_7d") or 0))
+        out = dict(EMPTY)
+        if self.ready:
+            with self._lock:
+                events = list(self._events.values())
+            cutoff = now - HISTORY
+            events = [e for e in events if e[0] > cutoff]
+            out.update(summarize(events, now, int(cfg.get("limit_5h") or 0), int(cfg.get("limit_7d") or 0)))
+            out["claude.source"] = "Estimativa local"
+        if self._use_api() and self._limits and mono - self._limits_t < API_STALE_S:
+            out.update(from_server(self._limits, now))
+            out["claude.source"] = "Servidor"
+        return out

@@ -71,8 +71,9 @@ DEFAULT = {
     "thresholds": {"temp": [75, 88], "pct": [80, 95]},
     "alerts": {"enabled": True, "temp_c": 90, "ram_pct": 95, "cooldown_s": 300},
     "logging": {"enabled": True, "interval_s": 5, "retention_days": 30},
-    # Uso do Claude Code (lido dos registros locais). Limites em tokens; 0 = automático (seu maior uso anterior).
-    "claude": {"dir": None, "limit_5h": 0, "limit_7d": 0},
+    # Uso do Claude Code. use_api: pede a % e o reset ao servidor da Anthropic (igual ao VS Code). Sem isso, ou se
+    # falhar, estima pelos registros locais; aí os limites (em tokens, 0 = automático) definem a %.
+    "claude": {"dir": None, "use_api": True, "limit_5h": 0, "limit_7d": 0},
     "start_with_windows": False,
     "diag_scenario": "geral",
     "diag_dir": None,        # pasta-base dos relatórios salvos (None = Documentos/PCMonitor)
