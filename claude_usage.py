@@ -28,7 +28,9 @@ WEEK = dt.timedelta(days=7)
 HISTORY = dt.timedelta(days=30)      # arquivos mais antigos que isso não são lidos
 REFRESH_S = 20
 API_URL = "https://api.anthropic.com/api/oauth/usage"
-API_EVERY_S = 120          # intervalo normal entre consultas ao servidor
+API_EVERY_S = 60           # intervalo normal entre consultas ao servidor
+ROLLOVER_GAP_S = 15        # quando uma janela (5 h / 7 d) vence: reconsulta logo, e repete a cada 15 s...
+ROLLOVER_TRIES = 4         # ...até 4 vezes por janela vencida (o servidor pode demorar a virar)
 API_RETRY_S = 300          # depois de uma falha
 API_STALE_S = 900          # dado do servidor mais velho que isso não é mais usado
 
@@ -144,7 +146,7 @@ def read_token(path=None, now=None):
 
 
 def parse_limits(data):
-    """Resposta do servidor -> {"5h": (%, reinício), "7d": (%, reinício)}; só o que veio válido."""
+    """Resposta do servidor -> {"5h": (%, reinício ou None), "7d": (...)}; só o que veio válido."""
     out = {}
     if not isinstance(data, dict):
         return out
@@ -153,8 +155,8 @@ def parse_limits(data):
         if not isinstance(item, dict):
             continue
         pct, reset = item.get("utilization"), _parse_ts(item.get("resets_at"))
-        if isinstance(pct, (int, float)) and not isinstance(pct, bool) and reset is not None:
-            out[name] = (float(pct), reset)
+        if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+            out[name] = (float(pct), reset)        # reset None = janela ainda não começou
     return out
 
 
@@ -174,6 +176,9 @@ def from_server(limits, now):
         if not item:
             continue
         pct, reset = item
+        if reset is None:
+            v[f"claude.{name}.pct"], v[f"claude.{name}.reset"], v[f"claude.{name}.reset_at"] = pct, None, None
+            continue
         left = (reset - now).total_seconds()
         v[f"claude.{name}.pct"] = pct if left > 0 else 0.0
         v[f"claude.{name}.reset"] = left if left > 0 else None
@@ -214,6 +219,8 @@ class ClaudeUsage:
         self._limits_t = 0.0              # monotonic da última resposta boa
         self._api_next = 0.0
         self._api_busy = False
+        self._rollover_next = 0.0         # janela vencida: quando pode reconsultar
+        self._rollover_tries = {}         # reinício vencido -> tentativas já feitas
 
     def folder(self):
         return self._folder or (self._cfg() or {}).get("dir") or default_dir()
@@ -283,6 +290,17 @@ class ClaudeUsage:
         self._limits, self._limits_t = limits, time.monotonic()
         return True
 
+    def _rollover_due(self, now, mono):
+        """Reinício (já vencido) de uma janela cujos dados precisam ser buscados de novo, ou None."""
+        if mono < self._rollover_next:
+            return None
+        for _pct, reset in self._limits.values():
+            if reset is not None and reset <= now and self._rollover_tries.get(reset, 0) < ROLLOVER_TRIES:
+                self._rollover_tries[reset] = self._rollover_tries.get(reset, 0) + 1
+                self._rollover_next = mono + ROLLOVER_GAP_S
+                return reset
+        return None
+
     def _poll_safe(self):
         ok = False
         try:
@@ -304,11 +322,13 @@ class ClaudeUsage:
             self._next = mono + REFRESH_S
             self._busy = True
             threading.Thread(target=self._refresh_safe, daemon=True, name="claude-usage").start()
-        if self._use_api() and not self._api_busy and mono >= self._api_next:
-            self._api_busy = True
-            threading.Thread(target=self._poll_safe, daemon=True, name="claude-usage-api").start()
         cfg = self._cfg() or {}
         now = now or dt.datetime.now(dt.timezone.utc)
+        if self._use_api() and not self._api_busy:
+            # na hora em que a janela de 5 h ou de 7 dias vence, busca o valor novo sem esperar o próximo ciclo
+            if mono >= self._api_next or self._rollover_due(now, mono):
+                self._api_busy = True
+                threading.Thread(target=self._poll_safe, daemon=True, name="claude-usage-api").start()
         out = dict(EMPTY)
         if self.ready:
             with self._lock:

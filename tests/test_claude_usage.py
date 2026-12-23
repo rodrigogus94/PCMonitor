@@ -181,6 +181,25 @@ class ServerTests(unittest.TestCase):
         u._limits_t = time.monotonic() - cu.API_STALE_S - 1      # dado velho demais
         self.assertEqual(u.values(now)["claude.source"], "Estimativa local")
 
+    def test_idle_window_without_reset_is_zero_not_missing(self):
+        lim = cu.parse_limits({"five_hour": {"utilization": 0, "resets_at": None},
+                               "seven_day": {"utilization": 3.0, "resets_at": "2026-12-24T05:00:00+00:00"}})
+        v = cu.from_server(lim, dt.datetime(2026, 12, 22, 13, 4, tzinfo=UTC))
+        self.assertEqual((v["claude.5h.pct"], v["claude.5h.reset"], v["claude.5h.reset_at"]), (0.0, None, None))
+
+    def test_refetches_when_a_window_expires_and_gives_up_after_a_few_tries(self):
+        u = cu.ClaudeUsage(lambda: {}, folder=self.tmp.name)
+        u._limits = cu.parse_limits(self.SAMPLE)                 # 5 h vence às 14:30 UTC
+        before = dt.datetime(2026, 12, 22, 14, 29, tzinfo=UTC)
+        after = dt.datetime(2026, 12, 22, 14, 31, tzinfo=UTC)
+        self.assertIsNone(u._rollover_due(before, 100.0))
+        self.assertIsNotNone(u._rollover_due(after, 100.0))      # venceu: busca já
+        self.assertIsNone(u._rollover_due(after, 105.0))         # mas não mais de uma vez a cada 15 s
+        tries = 1
+        for i in range(1, 10):
+            tries += u._rollover_due(after, 100.0 + 20 * i) is not None
+        self.assertEqual(tries, cu.ROLLOVER_TRIES)               # e para depois de algumas tentativas
+
     def test_api_can_be_turned_off(self):
         u = cu.ClaudeUsage(lambda: {"use_api": False}, folder=self.tmp.name)
         u._api_next = u._next = time.monotonic() + 1e6
